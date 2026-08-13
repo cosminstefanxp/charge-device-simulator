@@ -201,7 +201,7 @@ class DeviceOcppS(DeviceAbstract):
         if "chargeStartTime" not in options:
             options["chargeStartTime"] = self.utcnow_iso()
         if "meterStart" not in options:
-            options["meterStart"] = 1000
+            options["meterStart"] = self._default_meter_start(options)
 
     def fill_missing_options_charge_stop(self, options):
         if "chargeStopTime" not in options:
@@ -270,10 +270,16 @@ class DeviceOcppS(DeviceAbstract):
     async def action_charge_stop(self, options: dict) -> bool:
         action = "StopTransaction"
         self.logger.info(f"Action {action} Start")
+        # The outgoing stop register resolves inline here (this device does
+        # not route through fill_missing_options_charge_stop). Record it so
+        # the next session's default meterStart resumes from it instead of
+        # rewinding to 1000.
+        meter_stop = self.charge_meter_value_current(options)
+        self._last_meter_stop = meter_stop
         req_payload = {
             "timestamp": self.utcnow_iso(),
             "transactionId": self.charge_id,
-            "meterStop": self.charge_meter_value_current(options),
+            "meterStop": meter_stop,
             "idTag": options.get("idTag", "-"),
         }
         try:

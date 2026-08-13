@@ -128,7 +128,7 @@ class AbstractDeviceOcppJ(DeviceAbstract):
         if "chargeStartTime" not in options:
             options["chargeStartTime"] = self.utcnow_iso()
         if "meterStart" not in options:
-            options["meterStart"] = 1000
+            options["meterStart"] = self._default_meter_start(options)
 
     def fill_missing_options_charge_stop(self, options):
         if "chargeStopTime" not in options:
@@ -137,6 +137,10 @@ class AbstractDeviceOcppJ(DeviceAbstract):
             scripted_stop = self._scripted_stop_meter_value(options)
             options["meterStop"] = (scripted_stop if scripted_stop is not None
                                     else self.charge_meter_value_current(options))
+        # Record the register value that actually goes out — unconditionally,
+        # also when the operator pinned meterStop — so the next session's
+        # default meterStart resumes from it instead of rewinding to 1000.
+        self._last_meter_stop = options["meterStop"]
 
     def charge_meter_value_current(self, options: dict):
         self.fill_missing_options_charge_start(options)

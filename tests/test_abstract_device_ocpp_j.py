@@ -796,6 +796,90 @@ class TestScriptedMeterValuesStopReading:
         assert options["meterStop"] == 1000
 
 
+class TestMeterRegisterCarryAcrossSessions:
+    """Every RemoteStartTransaction builds a fresh options dict, so the
+    meterStop->meterStart carry inside _reset_charge_cycle_options (which
+    lives in the shared dict) can never reach remote-started sessions. The
+    device-level _last_meter_stop record must cover that shape: session N+1's
+    default meterStart resumes from session N's meterStop instead of
+    rewinding the register to 1000."""
+
+    def _finish_session(self, device, fixed_time, minutes=1):
+        """Run one session's fill_start/fill_stop pair on its own dict, the
+        way a remote-started flow does, and return the finished options."""
+        stop_time = fixed_time + datetime.timedelta(minutes=minutes)
+        options = {"connectorId": 1, "idTag": "TAG-A"}
+        with patch.object(AbstractDeviceOcppJ, 'utcnow', return_value=fixed_time), \
+             patch.object(AbstractDeviceOcppJ, 'utcnow_iso', return_value=fixed_time.isoformat()):
+            device.fill_missing_options_charge_start(options)
+        with patch.object(AbstractDeviceOcppJ, 'utcnow', return_value=stop_time), \
+             patch.object(AbstractDeviceOcppJ, 'utcnow_iso', return_value=stop_time.isoformat()):
+            device.fill_missing_options_charge_stop(options)
+        return options
+
+    def test_second_fresh_session_resumes_from_previous_meter_stop(self, ocpp_j_device, fixed_time):
+        first = self._finish_session(ocpp_j_device, fixed_time)
+        assert first["meterStart"] == 1000
+        assert first["meterStop"] == 2000
+
+        # Fresh dict — the shape by_middleware_req builds for RemoteStart.
+        second = {"connectorId": 1, "idTag": "TAG-B"}
+        with patch.object(AbstractDeviceOcppJ, 'utcnow_iso', return_value=fixed_time.isoformat()):
+            ocpp_j_device.fill_missing_options_charge_start(second)
+
+        assert second["meterStart"] == first["meterStop"] == 2000
+
+    def test_pinned_meter_stop_is_recorded_for_the_next_session(self, ocpp_j_device, fixed_time):
+        """The record must hold whatever register value actually went out —
+        also when the operator pinned meterStop and the fill had nothing to
+        compute."""
+        pinned = {"meterStop": 7777, "chargeStopTime": fixed_time.isoformat()}
+        ocpp_j_device.fill_missing_options_charge_stop(pinned)
+
+        fresh = {"connectorId": 1, "idTag": "TAG-B"}
+        with patch.object(AbstractDeviceOcppJ, 'utcnow_iso', return_value=fixed_time.isoformat()):
+            ocpp_j_device.fill_missing_options_charge_start(fresh)
+
+        assert fresh["meterStart"] == 7777
+
+    def test_scripted_session_does_not_take_the_carried_default(self, ocpp_j_device, fixed_time):
+        """Scripted register readings are absolute and replay identically
+        each session, so a carried meterStart above them would itself be a
+        register rewind — same guard as _reset_charge_cycle_options."""
+        first = self._finish_session(ocpp_j_device, fixed_time)
+        assert first["meterStop"] == 2000
+
+        scripted = {
+            "connectorId": 1,
+            "idTag": "TAG-B",
+            "meterValues": [
+                {"meterValue": 1500, "timestamp": "t1", "secondsToSleep": 0},
+                {"meterValue": 1800, "timestamp": "t2", "secondsToSleep": 0},
+            ],
+        }
+        with patch.object(AbstractDeviceOcppJ, 'utcnow_iso', return_value=fixed_time.isoformat()):
+            ocpp_j_device.fill_missing_options_charge_start(scripted)
+
+        assert scripted["meterStart"] == 1000
+
+    def test_explicit_meter_start_wins_over_the_carried_value(self, ocpp_j_device, fixed_time):
+        first = self._finish_session(ocpp_j_device, fixed_time)
+        assert first["meterStop"] == 2000
+
+        explicit = {"connectorId": 1, "idTag": "TAG-B", "meterStart": 500}
+        with patch.object(AbstractDeviceOcppJ, 'utcnow_iso', return_value=fixed_time.isoformat()):
+            ocpp_j_device.fill_missing_options_charge_start(explicit)
+
+        assert explicit["meterStart"] == 500
+
+    def test_first_session_still_defaults_to_1000(self, ocpp_j_device, fixed_time):
+        options = {"connectorId": 1, "idTag": "TAG-A"}
+        with patch.object(AbstractDeviceOcppJ, 'utcnow_iso', return_value=fixed_time.isoformat()):
+            ocpp_j_device.fill_missing_options_charge_start(options)
+
+        assert options["meterStart"] == 1000
+
+
 class TestInteractiveReservationHandlers:
     @pytest.mark.asyncio
     async def test_show_state_does_not_invoke_flows(self, ocpp_j_device):

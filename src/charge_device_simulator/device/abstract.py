@@ -26,6 +26,13 @@ class DeviceAbstract(abc.ABC):
         self.reservation_parent_id_tag: typing.Optional[str] = None
         self.reservation_expiry_date: typing.Optional[str] = None
         self._last_authorize_info: typing.Optional[typing.Dict[str, typing.Optional[str]]] = None
+        # Last stop register value this device reported to the backend.
+        # Consumed by _default_meter_start so the next session's default
+        # meterStart resumes from it — remote-started sessions build a fresh
+        # options dict per transaction, so the meterStop->meterStart carry in
+        # _reset_charge_cycle_options (which lives inside the shared dict)
+        # can never reach them.
+        self._last_meter_stop: typing.Optional[int] = None
         envKey = 'RESPONSE_TIMEOUT_SECONDS'
         self.response_timeout_seconds: int = int(os.environ[envKey]) if envKey in os.environ else 15
 
@@ -280,6 +287,24 @@ class DeviceAbstract(abc.ABC):
         last_sent = options.get(self._LAST_SENT_SCRIPTED_METER_VALUE)
         return last_sent if last_sent is not None else scripted_final
 
+    def _default_meter_start(self, options: typing.Dict[str, typing.Any]) -> int:
+        """Default register reading for a session whose options carry no
+        meterStart. Resumes from the last reported stop register when one is
+        known, so the energy register stays monotonic like a real meter even
+        when every session builds a fresh options dict (the remote-start
+        shape) — a StartTransaction below the previous StopTransaction is a
+        register rewind that CSMS meter-plausibility checks flag. Not applied
+        when a scripted meterValues list is configured (same guard as
+        _reset_charge_cycle_options): scripted register readings are absolute
+        and replay identically each session, so a carried meterStart above
+        them would itself be a rewind. An explicit meterStart in options
+        always wins — callers only reach this default when the key is
+        missing."""
+        if (self._last_meter_stop is not None
+                and self._scripted_final_meter_value(options) is None):
+            return self._last_meter_stop
+        return 1000
+
     # Recorded inside the options dict itself so the record travels with the
     # dict shared across cycles. Payload builders read specific keys only, so
     # the extra entry never reaches the wire.
@@ -304,7 +329,11 @@ class DeviceAbstract(abc.ABC):
         pinned (the configured session shape wins) or a scripted meterValues
         list is configured: its readings are absolute and replay identically
         each cycle, so carrying the stop forward would put meterStart above
-        the replayed samples (a register rewind). reservationId is always
+        the replayed samples (a register rewind). This carry only reaches
+        cycles that share the dict; sessions built from a fresh options dict
+        each time (remote starts) resume instead from the device-level
+        _last_meter_stop record via _default_meter_start — for shared-dict
+        cycles both mechanisms resolve to the same value. reservationId is always
         dropped: the reservation gate injects it per cycle, and replaying it
         would attach an already-consumed reservation to the next
         StartTransaction."""

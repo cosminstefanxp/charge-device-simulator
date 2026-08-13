@@ -334,3 +334,33 @@ class TestOcppSStopTransactionClearsChargeId:
 
         assert ok is False
         assert device_ocpp_s.charge_id == -1
+
+
+class TestOcppSMeterRegisterCarryAcrossSessions:
+    """OCPP-S resolves the stop register inline in action_charge_stop (it
+    does not route through fill_missing_options_charge_stop); the value that
+    goes out must still be recorded so a following session built from a
+    fresh options dict resumes from it instead of rewinding to 1000."""
+
+    @pytest.mark.asyncio
+    async def test_next_session_default_meter_start_resumes_from_stop(self, device_ocpp_s, fixed_time):
+        device_ocpp_s.charge_id = 555
+        device_ocpp_s.by_device_req_send = AsyncMock(return_value={"status": "Accepted"})
+        stop_time = fixed_time + datetime.timedelta(minutes=1)
+
+        with patch.object(DeviceOcppS, 'utcnow', return_value=stop_time), \
+             patch.object(DeviceOcppS, 'utcnow_iso', return_value=stop_time.isoformat()):
+            ok = await device_ocpp_s.action_charge_stop({
+                "connectorId": 1, "idTag": "X", "meterStart": 1000,
+                "chargeStartTime": fixed_time.isoformat(),
+            })
+
+        assert ok is True
+        sent_payload = device_ocpp_s.by_device_req_send.await_args.args[1]
+        assert sent_payload["meterStop"] == 2000
+
+        fresh = {}
+        with patch.object(DeviceOcppS, 'utcnow_iso', return_value=stop_time.isoformat()):
+            device_ocpp_s.fill_missing_options_charge_start(fresh)
+
+        assert fresh["meterStart"] == 2000
