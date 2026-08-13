@@ -270,6 +270,19 @@ class DeviceOcppJ201(AbstractDeviceOcppJ):
         self.logger.info(f"Action {action} End")
         return True
 
+    async def flow_status_preparing(self) -> bool:
+        log_title = self.flow_status_preparing.__name__
+        self.logger.info(f"Flow {log_title} Start")
+        if self.charge_in_progress:
+            self.logger.info(f"Flow {log_title} Skipped, charge in progress")
+        else:
+            self.is_preparing = True
+            if not await self.action_status_update("Occupied", {}):
+                self.is_preparing = False
+                return False
+        self.logger.info(f"Flow {log_title} End")
+        return True
+
     async def flow_charge(self, auto_stop: bool, options: dict) -> bool:
         log_title = self.flow_charge.__name__
         self.logger.info(f"Flow {log_title} Start")
@@ -286,8 +299,10 @@ class DeviceOcppJ201(AbstractDeviceOcppJ):
         if not await self.action_charge_start(options):
             # Occupied was already announced above; without this best-effort
             # rollback a rejected transaction start leaves the connector shown
-            # as Occupied on the CSMS forever.
-            await self.action_status_update("Available", options)
+            # as Occupied on the CSMS forever. If the operator pinned the
+            # Occupied state via flow_status_preparing, restore that instead.
+            rollback_status = "Occupied" if self.is_preparing else "Available"
+            await self.action_status_update(rollback_status, options)
             self.charge_in_progress = False
             return False
         self._consume_reservation_if_used(options)
@@ -297,7 +312,8 @@ class DeviceOcppJ201(AbstractDeviceOcppJ):
         # rejects any later RemoteStopTransaction.
         ok = await self.flow_charge_ongoing_loop(auto_stop, options)
         ok = await self.action_charge_stop(options) and ok
-        ok = await self.action_status_update("Available", options) and ok
+        final_status = "Occupied" if self.is_preparing else "Available"
+        ok = await self.action_status_update(final_status, options) and ok
         self.charge_in_progress = False
         if not ok:
             return False
