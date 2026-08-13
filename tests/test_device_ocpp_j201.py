@@ -261,3 +261,43 @@ class TestJ201NoStaleTransactionId:
         await device_ocpp_j201.action_meter_value({"connectorId": 1}, meter_value=100)
 
         assert sent == []
+
+
+class TestJ201StatusPreparingGate:
+    """flow_status_preparing must stay silent through the remote-stop window:
+    charge_in_progress is already False, but the transaction is still open
+    until the Ended TransactionEvent resolves and clears charge_id."""
+
+    @pytest.mark.asyncio
+    async def test_skips_while_transaction_still_open(self, device_ocpp_j201):
+        device_ocpp_j201.charge_in_progress = False
+        device_ocpp_j201.charge_id = "txn-1"
+        status_calls = []
+
+        async def track_status(status, options):
+            status_calls.append(status)
+            return True
+        device_ocpp_j201.action_status_update = track_status
+
+        result = await device_ocpp_j201.flow_status_preparing()
+
+        assert result is True
+        assert status_calls == []
+        assert device_ocpp_j201.is_preparing is False
+
+    @pytest.mark.asyncio
+    async def test_sends_occupied_when_fully_idle(self, device_ocpp_j201):
+        device_ocpp_j201.charge_in_progress = False
+        device_ocpp_j201.charge_id = -1
+        status_calls = []
+
+        async def track_status(status, options):
+            status_calls.append(status)
+            return True
+        device_ocpp_j201.action_status_update = track_status
+
+        result = await device_ocpp_j201.flow_status_preparing()
+
+        assert result is True
+        assert status_calls == ["Occupied"]
+        assert device_ocpp_j201.is_preparing is True

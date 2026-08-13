@@ -260,3 +260,77 @@ class TestOcppSFlowReserveStatusPayload:
         assert ok is True
         assert captured["StatusNotification"]["status"] == "Reserved"
         assert captured["StatusNotification"]["connectorId"] == 1
+
+
+class TestOcppSStatusPreparingGate:
+    """flow_status_preparing must stay silent through the remote-stop window:
+    charge_in_progress is already False, but the transaction is still open
+    until the StopTransaction attempt resolves and clears charge_id."""
+
+    @pytest.mark.asyncio
+    async def test_skips_while_transaction_still_open(self, device_ocpp_s):
+        device_ocpp_s.charge_in_progress = False
+        device_ocpp_s.charge_id = 555
+        status_calls = []
+
+        async def track_status(status, options):
+            status_calls.append(status)
+            return True
+        device_ocpp_s.action_status_update = track_status
+
+        result = await device_ocpp_s.flow_status_preparing()
+
+        assert result is True
+        assert status_calls == []
+        assert device_ocpp_s.is_preparing is False
+
+    @pytest.mark.asyncio
+    async def test_sends_preparing_when_fully_idle(self, device_ocpp_s):
+        device_ocpp_s.charge_in_progress = False
+        device_ocpp_s.charge_id = -1
+        status_calls = []
+
+        async def track_status(status, options):
+            status_calls.append(status)
+            return True
+        device_ocpp_s.action_status_update = track_status
+
+        result = await device_ocpp_s.flow_status_preparing()
+
+        assert result is True
+        assert status_calls == ["Preparing"]
+        assert device_ocpp_s.is_preparing is True
+
+
+class TestOcppSStopTransactionClearsChargeId:
+    """OCPP-S never reset charge_id after a stop; with the preparing flow now
+    gated on charge_session_active(), a kept id would suppress Preparing
+    forever after the first session. The reset mirrors the OCPP-J devices."""
+
+    def _options(self, fixed_time):
+        return {"connectorId": 1, "idTag": "X", "meterStart": 1000,
+                "chargeStartTime": fixed_time.isoformat()}
+
+    @pytest.mark.asyncio
+    async def test_accepted_stop_clears_charge_id(self, device_ocpp_s, fixed_time):
+        device_ocpp_s.charge_id = 555
+        device_ocpp_s.by_device_req_send = AsyncMock(
+            return_value={"status": "Accepted"})
+
+        ok = await device_ocpp_s.action_charge_stop(self._options(fixed_time))
+
+        assert ok is True
+        assert device_ocpp_s.charge_id == -1
+
+    @pytest.mark.asyncio
+    async def test_failed_stop_still_clears_charge_id(self, device_ocpp_s, fixed_time):
+        """There is no retry path; the local transaction context is dead once
+        a stop has been attempted, whatever the response says."""
+        device_ocpp_s.error_exit = False
+        device_ocpp_s.charge_id = 555
+        device_ocpp_s.by_device_req_send = AsyncMock(return_value=None)
+
+        ok = await device_ocpp_s.action_charge_stop(self._options(fixed_time))
+
+        assert ok is False
+        assert device_ocpp_s.charge_id == -1

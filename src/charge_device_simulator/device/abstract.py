@@ -176,6 +176,16 @@ class DeviceAbstract(abc.ABC):
     def charge_can_stop(self, req_id):
         return self.charge_in_progress and self.charge_id == req_id
 
+    def charge_session_active(self) -> bool:
+        # True while an OCPP transaction may still be open on the backend.
+        # charge_in_progress drops the moment a stop is requested (that is
+        # what makes the ongoing loop exit), seconds before StopTransaction
+        # actually goes out; charge_id survives until the stop attempt
+        # resolves. Idle-only flows (e.g. status_preparing) must gate on
+        # this, not on charge_in_progress alone, or they emit connector
+        # states mid-transaction.
+        return self.charge_in_progress or self.charge_id != -1
+
     def reservation_is_active(self) -> bool:
         return self.reservation_id is not None
 

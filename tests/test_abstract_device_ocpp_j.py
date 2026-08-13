@@ -137,9 +137,35 @@ class TestFlowStatusPreparing:
         assert ocpp_j_device.is_preparing is False
 
     @pytest.mark.asyncio
+    async def test_skips_during_remote_stop_window_while_transaction_open(self, ocpp_j_device):
+        """The RemoteStopTransaction race: flow_charge_stop clears
+        charge_in_progress immediately (that is what makes the ongoing loop
+        exit), but StopTransaction only goes out seconds later once the loop
+        notices the flag and Finishing has been sent. A preparing tick landing
+        in that window must not announce Preparing mid-transaction — the
+        transaction is still open as long as charge_id holds an id."""
+        ocpp_j_device.charge_in_progress = False
+        ocpp_j_device.charge_id = 555  # StopTransaction not yet resolved
+        ocpp_j_device.is_preparing = False
+
+        status_calls = []
+
+        async def track_status(status, options):
+            status_calls.append(status)
+            return True
+        ocpp_j_device.action_status_update = track_status
+
+        result = await ocpp_j_device.flow_status_preparing()
+
+        assert result is True
+        assert status_calls == []
+        assert ocpp_j_device.is_preparing is False
+
+    @pytest.mark.asyncio
     async def test_sends_preparing_when_idle(self, ocpp_j_device):
         """preparing should send Preparing status when charger is idle."""
         ocpp_j_device.charge_in_progress = False
+        ocpp_j_device.charge_id = -1  # no open transaction
         ocpp_j_device.is_preparing = False
 
         result = await ocpp_j_device.flow_status_preparing()

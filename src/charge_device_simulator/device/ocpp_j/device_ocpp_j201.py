@@ -273,8 +273,8 @@ class DeviceOcppJ201(AbstractDeviceOcppJ):
     async def flow_status_preparing(self) -> bool:
         log_title = self.flow_status_preparing.__name__
         self.logger.info(f"Flow {log_title} Start")
-        if self.charge_in_progress:
-            self.logger.info(f"Flow {log_title} Skipped, charge in progress")
+        if self.charge_session_active():
+            self.logger.info(f"Flow {log_title} Skipped, transaction in progress")
         else:
             self.is_preparing = True
             if not await self.action_status_update("Occupied", {}):

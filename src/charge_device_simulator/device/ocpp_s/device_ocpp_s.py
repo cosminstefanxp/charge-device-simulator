@@ -276,7 +276,15 @@ class DeviceOcppS(DeviceAbstract):
             "meterStop": self.charge_meter_value_current(options),
             "idTag": options.get("idTag", "-"),
         }
-        resp_payload = await self.by_device_req_send(action, req_payload)
+        try:
+            resp_payload = await self.by_device_req_send(action, req_payload)
+        finally:
+            # The local transaction context is dead once a stop has been
+            # attempted, whatever the response says — mirrors the OCPP-J
+            # devices. Without the reset charge_session_active() would stay
+            # True forever and keep the preparing flow suppressed after the
+            # session ended.
+            self.charge_id = -1
         if resp_payload is None or resp_payload['status'] != 'Accepted':
             await self.handle_error(
                 f"Action {action} Response Failed:\n{resp_payload!r}",
@@ -304,8 +312,8 @@ class DeviceOcppS(DeviceAbstract):
     async def flow_status_preparing(self) -> bool:
         log_title = self.flow_status_preparing.__name__
         self.logger.info(f"Flow {log_title} Start")
-        if self.charge_in_progress:
-            self.logger.info(f"Flow {log_title} Skipped, charge in progress")
+        if self.charge_session_active():
+            self.logger.info(f"Flow {log_title} Skipped, transaction in progress")
         else:
             self.is_preparing = True
             if not await self.action_status_update("Preparing", {}):
