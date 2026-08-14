@@ -33,6 +33,11 @@ class DeviceAbstract(abc.ABC):
         # _reset_charge_cycle_options (which lives inside the shared dict)
         # can never reach them.
         self._last_meter_stop: typing.Optional[int] = None
+        # Origin of the stop the running charge flow is about to report.
+        # A remote stop request only flips charge_in_progress; the flow that
+        # actually sends the stop payload owns the options dict and cannot see
+        # who asked, so the requester records the reason here instead.
+        self._pending_stop_reason: typing.Optional[str] = None
         envKey = 'RESPONSE_TIMEOUT_SECONDS'
         self.response_timeout_seconds: int = int(os.environ[envKey]) if envKey in os.environ else 15
 
@@ -337,6 +342,10 @@ class DeviceAbstract(abc.ABC):
         dropped: the reservation gate injects it per cycle, and replaying it
         would attach an already-consumed reservation to the next
         StartTransaction."""
+        # Device-level, not part of the dict: a cycle that recorded a stop
+        # origin but never reached its payload builder (a failed flow) would
+        # otherwise let the next cycle report the previous requester's reason.
+        self._pending_stop_reason = None
         pinned = options.get(self._PINNED_CHARGE_CYCLE_KEYS)
         if pinned is None:
             pinned = tuple(key for key in self._CHARGE_CYCLE_EPHEMERAL_KEYS if key in options)
@@ -352,6 +361,18 @@ class DeviceAbstract(abc.ABC):
         # Per-cycle delivery record; a stale value would make the next cycle's
         # stop reading repeat the previous cycle's last delivered sample.
         options.pop(self._LAST_SENT_SCRIPTED_METER_VALUE, None)
+
+    def _consume_stop_reason(self, options: typing.Dict[str, typing.Any]) -> str:
+        """Reason to report in the outgoing stop payload. An operator-pinned
+        stopReason wins, then the reason recorded by whoever requested the stop
+        (a remote request reports "Remote"), and a session nobody asked to stop
+        reports "Local". Consumed here so the recorded reason describes only the
+        session it was requested for."""
+        pending = self._pending_stop_reason
+        self._pending_stop_reason = None
+        if "stopReason" in options:
+            return options["stopReason"]
+        return pending if pending is not None else "Local"
 
     def _consume_reservation_if_used(self, options: typing.Dict[str, typing.Any]) -> None:
         if "reservationId" in options and self.reservation_is_active() \

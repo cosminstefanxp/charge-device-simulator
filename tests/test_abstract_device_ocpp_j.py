@@ -1183,3 +1183,41 @@ class TestInboundReserveNowCancelReservation:
 
         resp = ocpp_j_device.by_middleware_req_response_ready.await_args.args[1]
         assert resp == {"status": "Rejected"}
+
+
+class TestInboundRemoteStopReason:
+    """A CSMS-requested stop must reach the stop payload as reason Remote. The
+    handler cannot see the running flow's options dict, so it records the
+    origin on the device for the flow's payload builder to consume."""
+
+    @pytest.mark.asyncio
+    async def test_remote_stop_requests_reason_remote(self, ocpp_j_device):
+        ocpp_j_device.by_middleware_req_response_ready = AsyncMock()
+        ocpp_j_device.charge_in_progress = True
+        ocpp_j_device.charge_id = 555
+        ocpp_j_device.flow_charge_stop = MagicMock()
+
+        with patch("charge_device_simulator.device.utility.run_with_delay", return_value=None):
+            await ocpp_j_device.by_middleware_req("req1", "remotestoptransaction",
+                                                  {"transactionId": 555})
+
+        resp = ocpp_j_device.by_middleware_req_response_ready.await_args.args[1]
+        assert resp == {"status": "Accepted"}
+        ocpp_j_device.flow_charge_stop.assert_called_once_with("Remote")
+
+    @pytest.mark.asyncio
+    async def test_flow_charge_stop_records_reason_before_releasing_the_flow(self, ocpp_j_device):
+        ocpp_j_device.charge_in_progress = True
+
+        await ocpp_j_device.flow_charge_stop("Remote")
+
+        assert ocpp_j_device._pending_stop_reason == "Remote"
+        assert ocpp_j_device.charge_in_progress is False
+
+    @pytest.mark.asyncio
+    async def test_stop_without_a_requester_records_no_reason(self, ocpp_j_device):
+        ocpp_j_device.charge_in_progress = True
+
+        await ocpp_j_device.flow_charge_stop()
+
+        assert ocpp_j_device._pending_stop_reason is None

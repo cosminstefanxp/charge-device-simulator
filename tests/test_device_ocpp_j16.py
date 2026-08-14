@@ -265,6 +265,83 @@ class TestJ16StopTransactionPayload:
             payload["transactionData"][0]["sampledValue"][0]["value"]
 
 
+class TestJ16StopTransactionReason:
+    """StopTransaction.reason tells the CSMS who ended the session. The stop
+    request only flips charge_in_progress, so the origin used to be lost by the
+    time the running flow built the payload and every stop — remote ones
+    included — reported Local, which misprices remotely stopped sessions."""
+
+    def _options(self, **extra):
+        return {
+            "connectorId": 1, "idTag": "X", "meterStart": 1000,
+            "autoActionsLoopDelayInSeconds": 0, "autoActionsLoopCount": 1,
+            **extra,
+        }
+
+    async def _run_flow(self, device, options, auto_stop, stop_reason=None):
+        """Runs a charge cycle, optionally requesting a stop from the meter
+        loop the way the websocket reader does mid-session. Returns the
+        StopTransaction payloads sent."""
+        sent = []
+
+        async def fake_send(action, payload):
+            sent.append((action, payload))
+            if action == "StartTransaction":
+                return _stub_start_transaction_response()
+            if action == "MeterValues" and stop_reason is not None:
+                await device.flow_charge_stop(stop_reason)
+            return [3, "req-1", {"idTagInfo": {"status": "Accepted"}}]
+
+        device.by_device_req_send = AsyncMock(side_effect=fake_send)
+        await device.flow_charge(auto_stop, options)
+        return [p for a, p in sent if a == "StopTransaction"]
+
+    @pytest.mark.asyncio
+    async def test_remote_stop_reports_remote(self, device_ocpp_j16, no_sleep):
+        stops = await self._run_flow(device_ocpp_j16, self._options(),
+                                     auto_stop=False, stop_reason="Remote")
+
+        assert stops[0]["reason"] == "Remote"
+
+    @pytest.mark.asyncio
+    async def test_auto_stop_reports_local(self, device_ocpp_j16, no_sleep):
+        stops = await self._run_flow(device_ocpp_j16, self._options(), auto_stop=True)
+
+        assert stops[0]["reason"] == "Local"
+
+    @pytest.mark.asyncio
+    async def test_configured_stop_reason_wins_over_remote(self, device_ocpp_j16, no_sleep):
+        """An operator replaying a specific session shape pinned the reason."""
+        stops = await self._run_flow(device_ocpp_j16,
+                                     self._options(stopReason="EmergencyStop"),
+                                     auto_stop=False, stop_reason="Remote")
+
+        assert stops[0]["reason"] == "EmergencyStop"
+
+    @pytest.mark.asyncio
+    async def test_remote_reason_does_not_leak_into_the_next_cycle(self, device_ocpp_j16, no_sleep):
+        # Shared dict, exactly as Simulator.loop_flow_frequent passes it
+        options = self._options()
+
+        first = await self._run_flow(device_ocpp_j16, options,
+                                     auto_stop=False, stop_reason="Remote")
+        second = await self._run_flow(device_ocpp_j16, options, auto_stop=True)
+
+        assert first[0]["reason"] == "Remote"
+        assert second[0]["reason"] == "Local"
+
+    @pytest.mark.asyncio
+    async def test_reason_of_a_cycle_that_never_stopped_is_dropped(self, device_ocpp_j16, no_sleep):
+        """A recorded origin whose cycle never reached StopTransaction — a stop
+        request landing after a failed flow — must not describe the next
+        session."""
+        await device_ocpp_j16.flow_charge_stop("Remote")
+
+        stops = await self._run_flow(device_ocpp_j16, self._options(), auto_stop=True)
+
+        assert stops[0]["reason"] == "Local"
+
+
 class TestJ16StopTransactionConfHandling:
     """idTagInfo is optional in StopTransaction.conf and concerns the idTag's
     future authorization, not whether the stop was registered. An empty conf

@@ -392,7 +392,7 @@ class AbstractDeviceOcppJ(DeviceAbstract):
             if not self.charge_can_stop(req_payload["transactionId"] if "transactionId" in req_payload else 0):
                 resp_payload["status"] = "Rejected"
             else:
-                next_async_task = utility.run_with_delay(self.flow_charge_stop(), 2)
+                next_async_task = utility.run_with_delay(self.flow_charge_stop("Remote"), 2)
 
         if req_action == "ReserveNow".lower():
             reserve_options: typing.Dict[str, typing.Any] = self._reserve_now_options_from_payload(req_payload)
@@ -430,6 +430,9 @@ class AbstractDeviceOcppJ(DeviceAbstract):
         await self._ws.send(resp)
         self.logger.debug(f"Device Read, Request, Responded:\n{resp}")
 
-    async def flow_charge_stop(self):
+    async def flow_charge_stop(self, stop_reason: typing.Optional[str] = None):
+        # Recorded before the flag drops: clearing it is what releases the
+        # running flow towards the stop payload, which reads the reason there.
+        self._pending_stop_reason = stop_reason
         self.charge_in_progress = False
         pass

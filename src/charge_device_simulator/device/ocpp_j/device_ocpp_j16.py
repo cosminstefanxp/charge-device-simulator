@@ -156,7 +156,7 @@ class DeviceOcppJ16(AbstractDeviceOcppJ):
             "transactionId": self.charge_id,
             "meterStop": options["meterStop"],
             "idTag": id_tag,
-            "reason": options.get("stopReason", "Local"),
+            "reason": self._consume_stop_reason(options),
             # Backends build the CDR from the closing register reading; without
             # a Transaction.End sample some cannot price the session and leave
             # it closed-but-unbilled.
