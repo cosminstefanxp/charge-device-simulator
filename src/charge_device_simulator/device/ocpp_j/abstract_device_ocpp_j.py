@@ -431,8 +431,5 @@ class AbstractDeviceOcppJ(DeviceAbstract):
         self.logger.debug(f"Device Read, Request, Responded:\n{resp}")
 
     async def flow_charge_stop(self, stop_reason: typing.Optional[str] = None):
-        # Recorded before the flag drops: clearing it is what releases the
-        # running flow towards the stop payload, which reads the reason there.
-        self._pending_stop_reason = stop_reason
-        self.charge_in_progress = False
+        self._request_charge_stop(stop_reason)
         pass

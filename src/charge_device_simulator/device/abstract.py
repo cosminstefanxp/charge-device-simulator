@@ -38,6 +38,10 @@ class DeviceAbstract(abc.ABC):
         # actually sends the stop payload owns the options dict and cannot see
         # who asked, so the requester records the reason here instead.
         self._pending_stop_reason: typing.Optional[str] = None
+        # Set by _request_charge_stop to wake the ongoing loop out of its
+        # periodic wait; without it a stop landing mid-wait sits out the
+        # remainder of the period (default 15s) before StopTransaction.
+        self._charge_stop_requested: asyncio.Event = asyncio.Event()
         envKey = 'RESPONSE_TIMEOUT_SECONDS'
         self.response_timeout_seconds: int = int(os.environ[envKey]) if envKey in os.environ else 15
 
@@ -161,14 +165,37 @@ class DeviceAbstract(abc.ABC):
             charge_loop_max = options.get("autoActionsLoopCount", 5)
             charge_loop_counter = 0
             while self.charge_in_progress:
-                await asyncio.sleep(charge_loop_wait_seconds)
+                try:
+                    await asyncio.wait_for(self._charge_stop_requested.wait(),
+                                           timeout=charge_loop_wait_seconds)
+                except asyncio.TimeoutError:
+                    pass
+                if self._charge_stop_requested.is_set():
+                    # A requested stop exits without another periodic sample:
+                    # the stop payload's meterStop (and its Transaction.End
+                    # record) already covers the tail energy.
+                    break
                 charge_loop_counter += 1
                 if not await self.flow_charge_ongoing_actions(options):
                     return False
                 if auto_stop and charge_loop_counter >= charge_loop_max:
                     break
-            await asyncio.sleep(5)
+            # The cool-down only paces natural exits (auto_stop and the like);
+            # a requested stop must reach StopTransaction promptly.
+            if not self._charge_stop_requested.is_set():
+                await asyncio.sleep(5)
             return True
+
+    def _request_charge_stop(self, stop_reason: typing.Optional[str] = None) -> None:
+        """Ask the running charge flow to wrap up and send its stop payload.
+        The reason is recorded before the flag drops: clearing the flag is
+        what releases the flow towards the payload builder, which reads the
+        reason. The event wakes the ongoing loop out of its periodic wait so
+        the stop follows within moments instead of after the remainder of the
+        period."""
+        self._pending_stop_reason = stop_reason
+        self.charge_in_progress = False
+        self._charge_stop_requested.set()
 
     @staticmethod
     def utcnow_iso() -> str:
@@ -346,6 +373,9 @@ class DeviceAbstract(abc.ABC):
         # origin but never reached its payload builder (a failed flow) would
         # otherwise let the next cycle report the previous requester's reason.
         self._pending_stop_reason = None
+        # Same scope: a stop consumed by the previous cycle must not make the
+        # next cycle's ongoing loop exit on entry.
+        self._charge_stop_requested.clear()
         pinned = options.get(self._PINNED_CHARGE_CYCLE_KEYS)
         if pinned is None:
             pinned = tuple(key for key in self._CHARGE_CYCLE_EPHEMERAL_KEYS if key in options)

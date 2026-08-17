@@ -1,3 +1,4 @@
+import asyncio
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -339,6 +340,72 @@ class TestJ16StopTransactionReason:
 
         stops = await self._run_flow(device_ocpp_j16, self._options(), auto_stop=True)
 
+        assert stops[0]["reason"] == "Local"
+
+
+class TestJ16PromptRemoteStop:
+    """End-to-end shape of the prompt-stop fix: observed live, a RemoteStop
+    accepted mid-period sat out the rest of the 15s meter wait plus the 5s
+    cool-down before StopTransaction went out (~23s). The stop request now
+    wakes the loop, so StopTransaction follows within moments and still
+    reports reason Remote."""
+
+    @pytest.mark.asyncio
+    async def test_stop_transaction_follows_promptly_with_reason_remote(self, device_ocpp_j16):
+        sent = []
+
+        async def fake_send(action, payload):
+            sent.append((action, payload))
+            if action == "StartTransaction":
+                return _stub_start_transaction_response()
+            return [3, "req-1", {"idTagInfo": {"status": "Accepted"}}]
+
+        device_ocpp_j16.by_device_req_send = AsyncMock(side_effect=fake_send)
+        options = {"connectorId": 1, "idTag": "X", "meterStart": 1000,
+                   "autoActionsLoopDelayInSeconds": 30}
+
+        flow = asyncio.create_task(device_ocpp_j16.flow_charge(False, options))
+        while not any(a == "StatusNotification" and p["status"] == "Charging"
+                      for a, p in sent):
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.05)  # let the meter loop park in its wait
+        started = asyncio.get_running_loop().time()
+        await device_ocpp_j16.flow_charge_stop("Remote")
+        assert await asyncio.wait_for(flow, timeout=5) is True
+        elapsed = asyncio.get_running_loop().time() - started
+
+        stops = [p for a, p in sent if a == "StopTransaction"]
+        assert stops[0]["reason"] == "Remote"
+        assert elapsed < 2  # not the 30s period remainder, not the cool-down
+        assert not [p for a, p in sent if a == "MeterValues"]
+
+    @pytest.mark.asyncio
+    async def test_remote_stopped_cycle_does_not_short_circuit_the_next(self, device_ocpp_j16, no_sleep):
+        """The stop request is consumed per cycle: a fresh charge on the same
+        options dict must run its meter loop normally, not exit on entry."""
+        sent = []
+
+        async def fake_send(action, payload):
+            sent.append((action, payload))
+            if action == "StartTransaction":
+                return _stub_start_transaction_response()
+            if action == "MeterValues" and not stopped_first_cycle:
+                await device_ocpp_j16.flow_charge_stop("Remote")
+            return [3, "req-1", {"idTagInfo": {"status": "Accepted"}}]
+
+        device_ocpp_j16.by_device_req_send = AsyncMock(side_effect=fake_send)
+        # Shared dict, exactly as Simulator.loop_flow_frequent passes it
+        options = {"connectorId": 1, "idTag": "X", "meterStart": 1000,
+                   "autoActionsLoopDelayInSeconds": 0, "autoActionsLoopCount": 2}
+
+        stopped_first_cycle = False
+        await device_ocpp_j16.flow_charge(False, options)
+        stopped_first_cycle = True
+        sent.clear()
+        await device_ocpp_j16.flow_charge(True, options)
+
+        assert len([p for a, p in sent if a == "MeterValues"]) == 2
+        stops = [p for a, p in sent if a == "StopTransaction"]
         assert stops[0]["reason"] == "Local"
 
 

@@ -1221,3 +1221,84 @@ class TestInboundRemoteStopReason:
         await ocpp_j_device.flow_charge_stop()
 
         assert ocpp_j_device._pending_stop_reason is None
+
+
+class TestPromptStopOfOngoingLoop:
+    """A requested stop used to sit out the remainder of the loop's blind
+    period (default 15s) plus the 5s cool-down before the flow could send
+    StopTransaction. The stop request now wakes the loop's wait, so the flow
+    proceeds to Finishing/StopTransaction within moments of the request."""
+
+    @pytest.mark.asyncio
+    async def test_stop_request_mid_wait_exits_promptly_without_extra_sample(self, ocpp_j_device):
+        """No periodic MeterValues on the stop path either: the stop payload's
+        meterStop and Transaction.End record cover the tail energy."""
+        ocpp_j_device.charge_in_progress = True
+        ocpp_j_device.action_meter_value = AsyncMock(return_value=True)
+        options = {"autoActionsLoopDelayInSeconds": 30}
+
+        async def stop_shortly():
+            await asyncio.sleep(0.05)
+            await ocpp_j_device.flow_charge_stop("Remote")
+
+        stop_task = asyncio.create_task(stop_shortly())
+        started = asyncio.get_running_loop().time()
+        result = await ocpp_j_device.flow_charge_ongoing_loop(False, options)
+        elapsed = asyncio.get_running_loop().time() - started
+        await stop_task
+
+        assert result is True
+        assert elapsed < 2  # neither the 30s period nor the 5s cool-down
+        ocpp_j_device.action_meter_value.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_stop_requested_before_loop_entry_skips_wait_and_cooldown(self, ocpp_j_device):
+        """The 2s remote-start/remote-stop delays make it possible for a stop
+        to land after StartTransaction but before the loop is entered; the
+        loop must notice it on entry, not wait or serve the cool-down."""
+        ocpp_j_device.charge_in_progress = True
+        await ocpp_j_device.flow_charge_stop("Remote")
+        ocpp_j_device.action_meter_value = AsyncMock(return_value=True)
+        options = {"autoActionsLoopDelayInSeconds": 30}
+
+        started = asyncio.get_running_loop().time()
+        result = await ocpp_j_device.flow_charge_ongoing_loop(False, options)
+        elapsed = asyncio.get_running_loop().time() - started
+
+        assert result is True
+        assert elapsed < 2
+        ocpp_j_device.action_meter_value.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_unstopped_loop_keeps_periodic_sends_and_cooldown(self, ocpp_j_device):
+        """The natural-exit path (auto_stop) is untouched: one sample per
+        period, counter-bounded, and the 5s cool-down still paces the flow."""
+        ocpp_j_device.charge_in_progress = True
+        ocpp_j_device.action_meter_value = AsyncMock(return_value=True)
+        options = {"autoActionsLoopDelayInSeconds": 0, "autoActionsLoopCount": 3}
+
+        with patch("asyncio.sleep", new_callable=AsyncMock) as sleep_mock:
+            result = await ocpp_j_device.flow_charge_ongoing_loop(True, options)
+
+        assert result is True
+        assert ocpp_j_device.action_meter_value.await_count == 3
+        sleep_mock.assert_awaited_once_with(5)
+
+    @pytest.mark.asyncio
+    async def test_consumed_stop_does_not_short_circuit_the_next_cycle(self, ocpp_j_device):
+        """_reset_charge_cycle_options (run at the top of every flow_charge)
+        re-arms the wait; without that the cycle after a remote stop would
+        exit its loop on entry without delivering a single sample."""
+        options = {"autoActionsLoopDelayInSeconds": 0, "autoActionsLoopCount": 2}
+        ocpp_j_device.charge_in_progress = True
+        await ocpp_j_device.flow_charge_stop("Remote")
+        assert await ocpp_j_device.flow_charge_ongoing_loop(False, options) is True
+
+        ocpp_j_device._reset_charge_cycle_options(options)
+        ocpp_j_device.charge_in_progress = True
+        ocpp_j_device.action_meter_value = AsyncMock(return_value=True)
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            result = await ocpp_j_device.flow_charge_ongoing_loop(True, options)
+
+        assert result is True
+        assert ocpp_j_device.action_meter_value.await_count == 2

@@ -465,7 +465,7 @@ class DeviceOcppS(DeviceAbstract):
         return resp_payload
 
     async def flow_charge_stop(self):
-        self.charge_in_progress = False
+        self._request_charge_stop()
         pass
 
     async def loop_interactive_custom(self):
