@@ -42,6 +42,8 @@ class DeviceOcppJ16(AbstractDeviceOcppJ):
         if self.spec_chargePointSerialNumber is not None:
             json_payload['chargePointSerialNumber'] = self.spec_chargePointSerialNumber
         resp_json = await self.by_device_req_send(action, json_payload)
+        # Its interval paces the retry of a Rejected/Pending boot.
+        self._last_boot_resp = resp_json
         if resp_json is None or resp_json[2]['status'] != 'Accepted':
             await self.handle_error(
                 f"Action {action} Response Failed:\n{json.dumps(resp_json)}",
@@ -172,11 +174,12 @@ class DeviceOcppJ16(AbstractDeviceOcppJ):
             }]
         }
         try:
-            resp_json = await self.by_device_req_send(action, json_payload)
+            # Built once above, so a resend carries the original timestamp,
+            # meterStop and reason.
+            resp_json = await self.by_device_req_send_until_delivered(action, json_payload)
         finally:
-            # The local transaction context is dead once a stop has been
-            # attempted, whatever the conf says — there is no retry path, and
-            # a kept id would let a later triggered MeterValues re-attach the
+            # Kept through an outage until the stop was answered; after that a
+            # kept id would let a later triggered MeterValues re-attach the
             # dead transaction.
             self.charge_id = -1
         if resp_json is None or len(resp_json) != 3 or not isinstance(resp_json[2], dict):

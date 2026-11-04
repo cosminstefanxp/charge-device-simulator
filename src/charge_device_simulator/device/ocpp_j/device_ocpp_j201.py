@@ -17,6 +17,8 @@ if sys.platform != "win32":
     readline.get_completion_type()
 
 class DeviceOcppJ201(AbstractDeviceOcppJ):
+    _charging_connector_status = "Occupied"
+
     def __init__(self, device_id):
         super().__init__(device_id)
         self.protocols = ['ocpp2.0.1']
@@ -45,6 +47,8 @@ class DeviceOcppJ201(AbstractDeviceOcppJ):
                 json_payload['chargingStation']['modem'] = {}
             json_payload['chargingStation']['modem']['imsi'] = self.spec_imsi
         resp_json = await self.by_device_req_send(action, json_payload)
+        # Its interval paces the retry of a Rejected/Pending boot.
+        self._last_boot_resp = resp_json
         if resp_json is None or resp_json[2]['status'] != 'Accepted':
             await self.handle_error(
                 f"Action {action} Response Failed:\n{json.dumps(resp_json)}",
@@ -247,12 +251,13 @@ class DeviceOcppJ201(AbstractDeviceOcppJ):
             }
         }
         try:
-            resp_json = await self.by_device_req_send(action, json_payload)
+            # Built once above, so a resend carries the original timestamp,
+            # meter reading and seqNo.
+            resp_json = await self.by_device_req_send_until_delivered(action, json_payload)
         finally:
-            # The local transaction context is dead once an Ended event has
-            # been attempted, whatever the response says — there is no retry
-            # path, and a kept id would let a later triggered MeterValues
-            # replay the dead transaction's UUID.
+            # Kept through an outage until the Ended event was answered; after
+            # that a kept id would let a later triggered MeterValues replay
+            # the dead transaction's UUID.
             self.charge_id = -1
         if resp_json is None or len(resp_json) != 3 or not isinstance(resp_json[2], dict):
             await self.handle_error(
@@ -286,39 +291,39 @@ class DeviceOcppJ201(AbstractDeviceOcppJ):
     async def flow_charge(self, auto_stop: bool, options: dict) -> bool:
         log_title = self.flow_charge.__name__
         self.logger.info(f"Flow {log_title} Start")
-        self._reset_charge_cycle_options(options)
-        if not await self.action_authorize(options):
-            self.charge_in_progress = False
-            return False
-        if not self._pre_charge_reservation_gate(options):
-            self.charge_in_progress = False
-            return False
-        if not await self.action_status_update("Occupied", options):
-            self.charge_in_progress = False
-            return False
-        if not await self.action_charge_start(options):
-            # Occupied was already announced above; without this best-effort
-            # rollback a rejected transaction start leaves the connector shown
-            # as Occupied on the CSMS forever. If the operator pinned the
-            # Occupied state via flow_status_preparing, restore that instead.
-            rollback_status = "Occupied" if self.is_preparing else "Available"
-            await self.action_status_update(rollback_status, options)
-            self.charge_in_progress = False
-            return False
-        self._consume_reservation_if_used(options)
-        # The backend opened a transaction at StartTransaction; from here on a
-        # failed step must not skip StopTransaction, or the session is left
-        # open server-side (never billed/completed) while charge_can_stop
-        # rejects any later RemoteStopTransaction.
-        ok = await self.flow_charge_ongoing_loop(auto_stop, options)
-        ok = await self.action_charge_stop(options) and ok
-        final_status = "Occupied" if self.is_preparing else "Available"
-        ok = await self.action_status_update(final_status, options) and ok
-        self.charge_in_progress = False
-        if not ok:
-            return False
-        self.logger.info(f"Flow {log_title} End")
-        return True
+        try:
+            self._reset_charge_cycle_options(options)
+            if not await self.action_authorize(options):
+                return False
+            if not self._pre_charge_reservation_gate(options):
+                return False
+            if not await self.action_status_update("Occupied", options):
+                return False
+            if not await self.action_charge_start(options):
+                # Occupied was already announced above; without this best-effort
+                # rollback a rejected transaction start leaves the connector shown
+                # as Occupied on the CSMS forever. If the operator pinned the
+                # Occupied state via flow_status_preparing, restore that instead.
+                rollback_status = "Occupied" if self.is_preparing else "Available"
+                await self.action_status_update(rollback_status, options)
+                return False
+            self._consume_reservation_if_used(options)
+            self._charging_options = options
+            # The backend opened a transaction at StartTransaction; from here on a
+            # failed step must not skip StopTransaction, or the session is left
+            # open server-side (never billed/completed) while charge_can_stop
+            # rejects any later RemoteStopTransaction.
+            ok = await self.flow_charge_ongoing_loop(auto_stop, options)
+            self._charging_options = None
+            ok = await self.action_charge_stop(options) and ok
+            final_status = "Occupied" if self.is_preparing else "Available"
+            ok = await self.action_status_update(final_status, options) and ok
+            if not ok:
+                return False
+            self.logger.info(f"Flow {log_title} End")
+            return True
+        finally:
+            self._charge_session_ended()
 
     def _reserve_now_options_from_payload(
         self, req_payload: typing.Dict[str, typing.Any],

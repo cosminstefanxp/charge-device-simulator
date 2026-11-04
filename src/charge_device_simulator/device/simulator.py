@@ -26,6 +26,10 @@ class Simulator:
         self.is_interactive = False
         self.frequent_flows: typing.Dict[Flows, FrequentFlowOptions] = {}
         self.on_error = []
+        # True while (re)connecting, so errors raised meanwhile don't start a
+        # second, concurrent reconnect.
+        self._connecting = False
+        self._re_initialize_task: typing.Optional[asyncio.Task] = None
 
     async def loop_flow_frequent(self):
         time_loop = 0
@@ -92,19 +96,32 @@ class Simulator:
         self.device.on_error = self.on_error
         self.device.on_error.append(self.device_on_error)
         self.logger.info("Initialize")
-        while not await self.device.initialize():
-            await asyncio.sleep(10)
+        await self._connect(self.device.initialize)
         pass
 
     async def re_initialize(self):
         self.logger.info("Re-Initialize")
-        while not await self.device.re_initialize():
-            await asyncio.sleep(10)
+        await self._connect(self.device.re_initialize)
         pass
 
+    async def _connect(self, attempt: typing.Callable[[], typing.Awaitable[bool]]) -> None:
+        """Run `attempt` every 10 seconds until it succeeds or the simulator
+        ended (the device's initialize swallows end()'s cancellation)."""
+        self._connecting = True
+        try:
+            while not await attempt() and not self.is_ended:
+                await asyncio.sleep(10)
+        finally:
+            self._connecting = False
+
     async def device_on_error(self, desc, reason: ErrorReasons):
-        if reason == ErrorReasons.UnknownException:
-            await self.re_initialize()
+        # A closed socket reconnects at once too. In its own task: this runs
+        # inside the close watcher (which re_initialize cancels) or inside
+        # task_start's except block (whose exception would taint later logs).
+        if (reason in (ErrorReasons.UnknownException, ErrorReasons.ConnectionError)
+                and not self._connecting and not self.is_ended):
+            self._connecting = True
+            self._re_initialize_task = asyncio.create_task(self.re_initialize())
         pass
 
     async def lifecycle_start(self):
@@ -123,6 +140,9 @@ class Simulator:
 
     async def end(self):
         self.is_ended = True
+        # Or a reconnect in flight would bring the device back up.
+        if self._re_initialize_task is not None:
+            self._re_initialize_task.cancel()
         await self.device.end()
         pass
 

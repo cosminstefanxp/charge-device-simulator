@@ -202,6 +202,8 @@ class TestSimulatorErrorHandling:
     async def test_unknown_exception_triggers_re_initialize(self, simulator, mock_device):
         """Test that UnknownException error reason triggers re_initialize."""
         await simulator.device_on_error("test error", ErrorReasons.UnknownException)
+        # The reconnect runs in its own task (see device_on_error).
+        await simulator._re_initialize_task
 
         mock_device.re_initialize.assert_called_once()
 

@@ -42,6 +42,10 @@ class DeviceAbstract(abc.ABC):
         # periodic wait; without it a stop landing mid-wait sits out the
         # remainder of the period (default 15s) before StopTransaction.
         self._charge_stop_requested: asyncio.Event = asyncio.Event()
+        # Cleared while the backend can't take requests (OCPP-J: socket down or
+        # boot not accepted yet). Devices without a persistent link never clear it.
+        self._connected: asyncio.Event = asyncio.Event()
+        self._connected.set()
         envKey = 'RESPONSE_TIMEOUT_SECONDS'
         self.response_timeout_seconds: int = int(os.environ[envKey]) if envKey in os.environ else 15
 
@@ -156,9 +160,11 @@ class DeviceAbstract(abc.ABC):
             options[self._LAST_SENT_SCRIPTED_METER_VALUE] = options.get("meterStart")
             for i in meter_values:
                 await asyncio.sleep(i["secondsToSleep"])
-                if not await self.action_meter_value(options, meter_value=i["meterValue"], time_stamp=i["timestamp"]):
+                if await self.action_meter_value(options, meter_value=i["meterValue"], time_stamp=i["timestamp"]):
+                    options[self._LAST_SENT_SCRIPTED_METER_VALUE] = i["meterValue"]
+                elif self._connected.is_set():
                     return False
-                options[self._LAST_SENT_SCRIPTED_METER_VALUE] = i["meterValue"]
+                # Offline: the sample is skipped, as in the periodic loop below.
             return True
         else:
             charge_loop_wait_seconds = options.get("autoActionsLoopDelayInSeconds", 15)
@@ -176,7 +182,10 @@ class DeviceAbstract(abc.ABC):
                     # record) already covers the tail energy.
                     break
                 charge_loop_counter += 1
-                if not await self.flow_charge_ongoing_actions(options):
+                # A sample that fails while offline is skipped, not fatal: the
+                # register is wall-clock based, so the next one after the
+                # reconnect carries the right total.
+                if not await self.flow_charge_ongoing_actions(options) and self._connected.is_set():
                     return False
                 if auto_stop and charge_loop_counter >= charge_loop_max:
                     break
